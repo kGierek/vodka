@@ -161,19 +161,48 @@ const WET_RANKS: [usize; 2] = [5, 6];
 /// calendar order, 7 wraps to 0): mostly the next or previous one.
 const NEAR: [f32; 5] = [0.0, 1.0, 0.3, 0.08, 0.03];
 
+/// All eight seasons allowed (bit = rank).
+const ALL_SEASONS: u8 = 0xFF;
+
 /// The weight of every rank as the next season after `from` with rain chance
-/// `chance` (0 to 1). `neighbours`: weight by distance round the year too (the
-/// first season after loading does not). `from` itself never comes next.
-fn florida_weights(from: i32, chance: f32, neighbours: bool) -> [f32; MAX_SUBSEASONS] {
-    let chance = chance.clamp(0.0, 1.0);
-    let dry = if chance <= 0.0 { &DRY_WINTER } else { &DRY_WEIGHT };
+/// `chance` (0 to 1), among the seasons `allowed` (bit = rank; the F10 season
+/// switches). `neighbours`: weight by distance round the year too (the first
+/// season after loading does not). `from` itself never comes next. Without an
+/// allowed wet season the chance goes to the dry ones, and the other way round.
+fn florida_weights(from: i32, chance: f32, neighbours: bool, allowed: u8) -> [f32; MAX_SUBSEASONS] {
+    let allowed = if allowed == 0 { ALL_SEASONS } else { allowed };
+    let ok = |rank: usize| allowed & (1 << rank) != 0;
+    let masked = |table: &[f32; MAX_SUBSEASONS]| {
+        let mut d = *table;
+        for (rank, v) in d.iter_mut().enumerate() {
+            if !ok(rank) || WET_RANKS.contains(&rank) {
+                *v = 0.0;
+            }
+        }
+        d
+    };
+    let mut chance = chance.clamp(0.0, 1.0);
+    let mut dry = masked(if chance <= 0.0 { &DRY_WINTER } else { &DRY_WEIGHT });
+    if dry.iter().sum::<f32>() <= 0.0 {
+        dry = masked(&DRY_WEIGHT);
+    }
     let dry_total: f32 = dry.iter().sum();
+    let wet_count = WET_RANKS.iter().filter(|&&r| ok(r)).count();
+    if wet_count == 0 {
+        chance = 0.0;
+    } else if dry_total <= 0.0 {
+        chance = 1.0;
+    }
     let mut w = [0.0f32; MAX_SUBSEASONS];
     for (rank, slot) in w.iter_mut().enumerate() {
-        let base = if WET_RANKS.contains(&rank) {
-            chance / WET_RANKS.len() as f32
-        } else {
+        let base = if !ok(rank) {
+            0.0
+        } else if WET_RANKS.contains(&rank) {
+            chance / wet_count as f32
+        } else if dry_total > 0.0 {
             (1.0 - chance) * dry[rank] / dry_total
+        } else {
+            0.0
         };
         let dist = {
             let d = (rank as i32 - from).rem_euclid(MAX_SUBSEASONS as i32);
@@ -329,16 +358,23 @@ fn vanilla_chosen() -> bool {
         })
 }
 
-/// Whether F10 asked for a new season since the last call (never on the
-/// first): the season mode changed, or the shuffle choice did. A new rainy
-/// season chance counts from the next change on.
-fn menu_choice_changed() -> bool {
+/// What F10 changed since the last call (nothing on the first): `.0` the
+/// season mode or the shuffle choice (a new season now), `.1` the seasons
+/// switched on or off (a new season only if the current one is now off). A new
+/// rainy season chance counts from the next change on.
+fn menu_choice_changed() -> (bool, bool) {
     static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
     let mode = u64::from(larp_hle::settings::weather_seasons().unwrap_or(0));
     let shuffles = u64::from(larp_hle::settings::season_shuffles());
-    let key = (mode << 8) | shuffles;
+    let allowed = u64::from(larp_hle::settings::seasons_allowed());
+    let key = (mode << 16) | (allowed << 8) | shuffles;
     let last = LAST.swap(key, Ordering::AcqRel);
-    last != u64::MAX && last != key
+    if last == u64::MAX {
+        return (false, false);
+    }
+    let draw = (last >> 16) != (key >> 16) || (last & 0xFF) != (key & 0xFF);
+    let mask = ((last >> 8) & 0xFF) != ((key >> 8) & 0xFF);
+    (draw, mask)
 }
 
 /// The fix's name and version for the F10 line, when the weather fix is in.
@@ -381,6 +417,8 @@ enum Chooser {
 
 struct SeasonPlan {
     bag: Vec<i32>,
+    /// The seasons it may pick (bit = rank; the F10 season switches).
+    allowed: u8,
     current: i32,
     last_day: i32,
     rng: u64,
@@ -392,6 +430,7 @@ impl SeasonPlan {
     fn new(seed: u64) -> Self {
         Self {
             bag: Vec::new(),
+            allowed: ALL_SEASONS,
             current: -1,
             last_day: i32::MIN,
             rng: seed | 1,
@@ -428,8 +467,14 @@ impl SeasonPlan {
     }
 
     fn draw(&mut self, avoid: i32, source: &[i32]) -> i32 {
+        // Drop what was switched off since the bag was filled.
+        let allowed = self.allowed;
+        self.bag.retain(|&r| allowed & (1 << (r & 7)) != 0);
         if self.bag.is_empty() {
-            self.refill(avoid, source);
+            // Only the allowed seasons (all of them if that leaves none).
+            let allowed: Vec<i32> = source.iter().copied().filter(|&r| self.allowed & (1 << (r & 7)) != 0).collect();
+            let from = if allowed.is_empty() { source.to_vec() } else { allowed };
+            self.refill(avoid, &from);
         }
         self.bag.pop().unwrap_or(0)
     }
@@ -437,7 +482,7 @@ impl SeasonPlan {
     /// The next Florida season after `from` (the first after loading when
     /// `first`): one rank drawn by [`florida_weights`].
     fn florida_next(&mut self, from: i32, chance: f32, first: bool) -> i32 {
-        let w = florida_weights(from, chance, !first);
+        let w = florida_weights(from, chance, !first, self.allowed);
         let total: f32 = w.iter().sum();
         if total <= 0.0 {
             return self.draw(from, &SEASON_BAG);
@@ -459,6 +504,7 @@ impl SeasonPlan {
     fn redraw(&mut self) {
         self.current = -1;
         self.last_day = i32::MIN;
+        self.bag.clear();
     }
 
     /// The season wanted on `weather_day` (days counted from the change hour), changing
@@ -1547,9 +1593,15 @@ extern "system" fn hook_update_dynamic() {
             SeasonMode::Fixed(r) => Some(r),
             SeasonMode::Random { days, bag } => season_plan().lock().ok().map(|mut plan| {
                 // A new season mode or a shuffle in F10: a new season at once.
-                if menu_choice_changed() {
+                plan.allowed = larp_hle::settings::seasons_allowed();
+                let (draw, mask) = menu_choice_changed();
+                let now_off = |r: i32| (0..8).contains(&r) && plan.allowed & (1 << r) == 0;
+                if draw || (mask && (now_off(cur_rank) || now_off(plan.current))) {
                     plan.redraw();
-                    tracing::info!("weather: season override: F10 mode change or shuffle, drawing a new season");
+                    tracing::info!("weather: season override: F10 mode change, shuffle or season switched off, drawing a new season");
+                } else if mask {
+                    // A season switched on or off elsewhere: the bag is drawn anew.
+                    plan.bag.clear();
                 }
                 let chooser = match bag {
                     SeasonBag::Florida => Chooser::Florida(rain_chance()),
@@ -2146,11 +2198,11 @@ mod tests {
     /// chance can start straight in a wet season.
     #[test]
     fn the_first_florida_season_can_jump() {
-        let w = super::florida_weights(0, 1.0, false);
+        let w = super::florida_weights(0, 1.0, false, super::ALL_SEASONS);
         assert!(w[5] > 0.0 && w[6] > 0.0 && w[0] == 0.0);
-        let w = super::florida_weights(0, 1.0, true);
+        let w = super::florida_weights(0, 1.0, true, super::ALL_SEASONS);
         assert!(w[5] > 0.0, "a far season stays possible, only less likely");
-        assert!(super::florida_weights(5, 0.5, true)[4] > super::florida_weights(5, 0.5, true)[1]);
+        assert!(super::florida_weights(5, 0.5, true, super::ALL_SEASONS)[4] > super::florida_weights(5, 0.5, true, super::ALL_SEASONS)[1]);
     }
 
     /// A changed F10 choice draws a new season at once, on the same day, by the
@@ -2187,6 +2239,41 @@ mod tests {
                 assert!((0..=2).contains(&dry) && dry != from, "{from} -> {dry}");
             }
         }
+    }
+
+    /// Seasons switched off in F10 never come, whatever the mode or chance; with
+    /// every season off, all count again.
+    #[test]
+    fn switched_off_seasons_never_come() {
+        use super::{ALL_SEASONS, SEASON_BAG, florida_weights};
+        let no_summer_2_spring_2: u8 = ALL_SEASONS & !(1 << 5) & !(1 << 3);
+        let mut plan = SeasonPlan::new(11);
+        plan.allowed = no_summer_2_spring_2;
+        for from in 0..8 {
+            for chance in [0.0, 0.35, 1.0] {
+                for first in [true, false] {
+                    for _ in 0..40 {
+                        let r = plan.florida_next(from, chance, first);
+                        assert!(r != 5 && r != 3, "{from} {chance} -> {r}");
+                    }
+                }
+            }
+        }
+        // 100% with only one wet season left: always that one.
+        assert!((0..50).all(|_| plan.florida_next(0, 1.0, true) == 6));
+        // No wet season allowed: the chance goes to the dry ones.
+        let dry_only = ALL_SEASONS & !(1 << 5) & !(1 << 6);
+        let w = florida_weights(0, 1.0, false, dry_only);
+        assert!(w[5] == 0.0 && w[6] == 0.0 && w.iter().sum::<f32>() > 0.0);
+        // The bag skips them too.
+        let mut bagged = SeasonPlan::new(3);
+        bagged.allowed = no_summer_2_spring_2;
+        for _ in 0..100 {
+            let r = bagged.draw(-1, &SEASON_BAG);
+            assert!(r != 5 && r != 3, "{r}");
+        }
+        // Everything off counts as everything on.
+        assert!(florida_weights(0, 0.35, false, 0).iter().sum::<f32>() > 0.0);
     }
 
     /// The calendar year walks the seasons in calendar order with real proportions.

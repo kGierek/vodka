@@ -27,7 +27,7 @@ use super::{At, DateTime, SeasonDayState, WeatherEvalOut, clock_is_valid, get, g
 use crate::rain::Look;
 
 /// Shown in the F10 weather line.
-pub(super) const VERSION: &str = "FloridaWeatherFix v5.0.1";
+pub(super) const VERSION: &str = "FloridaWeatherFix v5.3";
 
 /// The clock's minute scale (1: as the title).
 const MINUTE_SCALE: usize = 0x07F0_28E0;
@@ -118,6 +118,12 @@ pub(super) fn status() -> String {
         if !l.is_empty() {
             out.push_str(&format!("   {name} {l}"));
         }
+    }
+    let allowed = larp_hle::settings::seasons_allowed();
+    if allowed != 0xFF && allowed != 0 {
+        const NAMES: [&str; 8] = ["Winter 1", "Winter 2", "Spring 1", "Spring 2", "Summer 1", "Summer 2", "Autumn 1", "Autumn 2"];
+        let off: Vec<&str> = (0..8).filter(|r| allowed & (1 << r) == 0).map(|r| NAMES[r]).collect();
+        out.push_str(&format!("   Off: {}", off.join(", ")));
     }
     if larp_hle::settings::hurricanes() {
         out.push_str(if with(|c| c.hurricane.is_some()) { "   Hurricane!" } else { "   Hurricanes on" });

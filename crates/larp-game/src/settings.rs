@@ -110,6 +110,10 @@ pub enum Target {
     /// A test tool: shows the weather kinds one by one (`apps/larp` `weather`);
     /// 0 off, any other change the next one.
     WeatherPreview,
+    /// Whether the random season modes may pick this season (rank 0 to 7):
+    /// 0 off, 1 on (`apps/larp` `weather`). The menu offers it for the two
+    /// yellowish seasons, Spring 2 (3) and Summer 2 (5).
+    SeasonOn(u8),
 }
 
 impl Target {
@@ -145,6 +149,7 @@ impl Target {
             Target::SeasonDays => Some("setx value, else vanilla (2 days)"),
             Target::ShuffleSeason => Some("vanilla, no shuffle"),
             Target::WeatherPreview => Some("vanilla, off"),
+            Target::SeasonOn(_) => Some("vanilla, on"),
         }
     }
 
@@ -183,7 +188,8 @@ impl Target {
             | Target::WetSeasonRain
             | Target::SeasonDays
             | Target::ShuffleSeason
-            | Target::WeatherPreview => false,
+            | Target::WeatherPreview
+            | Target::SeasonOn(_) => false,
         }
     }
 }
@@ -982,6 +988,26 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: None,
     },
+    Setting {
+        key: "season_spring_2",
+        page: Page::Picture,
+        label: "Season: Spring 2 (yellowish)",
+        about: "Off: Spring 2 (from April) is never picked; its warm light looks yellowish. No downside, it is a dry season.",
+        target: Target::SeasonOn(3),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "season_summer_2",
+        page: Page::Picture,
+        label: "Season: Summer 2 (yellowish)",
+        about: "Off: Summer 2 (from late June) is never picked; its light looks yellowish. Downside: half the rainy season, less rain.",
+        target: Target::SeasonOn(5),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -1158,7 +1184,8 @@ mod tests {
     #[test]
     fn the_weather_and_time_options_fit_the_menu() {
         let keys = [
-            "weather_seasons", "season_days", "shuffle_season", "rain_chance", "rain_length", "hurricanes", "fog", "clouds", "wet_season_rain", "weather_preview", "rain_fix",
+            "weather_seasons", "season_days", "shuffle_season", "season_spring_2", "season_summer_2",
+            "rain_chance", "rain_length", "hurricanes", "fog", "clouds", "wet_season_rain", "weather_preview", "rain_fix",
             "day_length", "night_length",
         ];
         for key in keys {
